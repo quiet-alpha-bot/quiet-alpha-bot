@@ -57,7 +57,7 @@ from .timeutil import et_date, et_datetime, to_et, utcnow
 from .tracker import Tracker
 from .uw_client import UWClient
 from .watch_engine import WatchEngine
-from .webhook import WebhookServer
+from .webhook import OptionsNotice, WebhookServer
 
 logger = logging.getLogger("quiet-alpha.runtime")
 
@@ -171,6 +171,18 @@ class AutomationRuntime:
         if self.uw is not None:
             self.watch = WatchEngine(s, self.db, self.uw, self.publisher)
 
+        options_callback = None
+        if s.owner_user_id is not None and s.owner_user_id > 0:
+            options_publisher = Publisher(self.app.bot, str(s.owner_user_id), self.db)
+
+            def schedule_options_notice(notice: OptionsNotice) -> None:
+                self._spawn(
+                    options_publisher.text_once("options_alert", notice.id, "OPTIONS_ALERT", notice.message),
+                    f"qa-options-alert-{notice.id}",
+                )
+
+            options_callback = schedule_options_notice
+
         self.webhook = WebhookServer(
             db=self.db,
             secret=s.tv_webhook_secret,
@@ -180,6 +192,7 @@ class AutomationRuntime:
             intake_enabled=s.flags.tv_intake,
             on_new_signal=self._schedule_signal,
             health=self.health,
+            on_options_notice=options_callback,
         )
         await self.webhook.start()
 
