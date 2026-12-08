@@ -41,6 +41,17 @@ class TWSProvider:
         if not self.authorized(request): raise web.HTTPUnauthorized()
         from .occ import parse_occ
         body=await request.json()
+        if body.get('radar') is True:
+            from datetime import timedelta
+            from .tws_radar import TWSActivity, activity_text
+            now=datetime.now(timezone.utc)
+            try:
+                snapshot=await TWSActivity(self).radar_snapshot(now-timedelta(minutes=5),now)
+            except UWError as exc:
+                return web.json_response({'ok':False,'reason':exc.kind},status=503)
+            return web.json_response({'ok':bool(snapshot.contracts),'source':'TWS',
+                                      'contracts_with_activity':len(snapshot.contracts),
+                                      'coverage':snapshot.coverage,'report':activity_text(snapshot,now)})
         symbols=body.get('symbols',[])
         if not isinstance(symbols,list) or not 1<=len(symbols)<=5 or any(not isinstance(s,str) or not parse_occ(s) for s in symbols):
             raise web.HTTPBadRequest()
