@@ -53,6 +53,9 @@ def radar_header(at, opening):
 
 
 def radar_text(snapshot, at, opening=False):
+    if getattr(snapshot,"source",None)=="TWS":
+        from .tws_radar import activity_text
+        return activity_text(snapshot,at,opening)
     calls, puts = snapshot.strongest("CALL"), snapshot.strongest("PUT")
     lines = radar_header(at, opening)
     call_total = sum((c.premium for c in snapshot.contracts.values() if c.direction == "CALL"), Decimal(0))

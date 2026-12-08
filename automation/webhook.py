@@ -153,10 +153,12 @@ class WebhookServer:
         self._on_new_signal = on_new_signal
         self._on_options_notice = on_options_notice
         self._health = health
+        self.market_data = None
         self._runner: Optional[web.AppRunner] = None
 
     async def start(self) -> None:
-        app = web.Application(client_max_size=self._max_body)
+        app = web.Application(client_max_size=max(self._max_body, 131072) if self.market_data else self._max_body)
+        if self.market_data is not None: self.market_data.routes(app)
         app.router.add_post(self._path, self._handle_signal)
         app.router.add_post(OPTIONS_ALERT_PATH, self._handle_options_notice)
         app.router.add_get("/health", self._handle_health)
@@ -183,6 +185,8 @@ class WebhookServer:
         try:
             body = await request.read()
         except web.HTTPRequestEntityTooLarge:
+            return web.json_response({"ok": False, "error": "too large"}, status=413)
+        if len(body) > self._max_body:
             return web.json_response({"ok": False, "error": "too large"}, status=413)
         try:
             raw = json.loads(body.decode("utf-8"))

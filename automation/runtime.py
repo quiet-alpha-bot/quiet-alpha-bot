@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 from dataclasses import replace
 from datetime import date, timedelta
 from decimal import Decimal
@@ -134,7 +135,11 @@ class AutomationRuntime:
         # Effective flags: a component whose requirements are missing is
         # switched off (fail closed) instead of half-running.
         off: dict[str, bool] = {}
-        if not s.uw_api_key:
+        tws_mode = os.getenv("MARKET_DATA_PROVIDER", "UW").upper() == "TWS"
+        if tws_mode:
+            for name in ("uw_watch", "uw_watch_notify", "flow_selection"):
+                if hasattr(s.flags, name): off[name] = False
+        if not s.uw_api_key and not tws_mode:
             for name in ("uw_watch", "selection", "tracking", "liquidity_radar", "flow_selection"):
                 if getattr(s.flags, name):
                     off[name] = False
@@ -149,27 +154,35 @@ class AutomationRuntime:
             s = replace(s, flags=replace(s.flags, **off))
             self.settings = s
 
-        if s.uw_api_key:
+        if tws_mode:
+            from .tws_provider import TWSProvider
+            self.uw = TWSProvider(s.uw)
+            await self.uw.start()
+        elif s.uw_api_key:
             self.uw = UWClient(s.uw_api_key, s.uw)
             await self.uw.start()
 
         if self.uw is not None:
-            self.liquidity = LiquidityService(self.uw, s.selection.flow_max_pages)
-            self.radar = LiquidityRadar(s, self.db, self.publisher, self.liquidity)
-            self.contract_support = ContractSupport(s, self.db, self.publisher, self.liquidity)
-            self.company_radar = CompanyRadar(s, self.db, self.publisher, self.uw)
             self.company_tracking = CompanyTracking(s,self.db,self.app.bot,self.uw)
             self.company_reports = CompanyReports(self.company_tracking)
-            self.company_radar.company_tracking = self.company_tracking
-        self.pipeline = SignalPipeline(s, self.db, self.uw, self.publisher, self.liquidity)
-        if self.uw is not None:
-            self.spx_radar = SPXRadar(s, self.db, self.publisher, self.uw)
-            self.opportunities = AutonomousOpportunities(s, self.db, self.uw, self.liquidity,
-                                                         self.pipeline, self._schedule_signal)
+            if tws_mode:
+                from .tws_radar import TWSActivity
+                self.liquidity = TWSActivity(self.uw)
+                self.radar = LiquidityRadar(s,self.db,self.publisher,self.liquidity)
+            else:
+                self.liquidity = LiquidityService(self.uw,s.selection.flow_max_pages)
+                self.radar = LiquidityRadar(s,self.db,self.publisher,self.liquidity)
+                self.contract_support = ContractSupport(s,self.db,self.publisher,self.liquidity)
+                self.company_radar = CompanyRadar(s,self.db,self.publisher,self.uw)
+                self.company_radar.company_tracking = self.company_tracking
+        self.pipeline = SignalPipeline(s,self.db,self.uw,self.publisher,None if tws_mode else self.liquidity)
+        if self.uw is not None and not tws_mode:
+            self.spx_radar = SPXRadar(s,self.db,self.publisher,self.uw)
+            self.opportunities = AutonomousOpportunities(s,self.db,self.uw,self.liquidity,
+                                                         self.pipeline,self._schedule_signal)
             self.pipeline.autonomous = self.opportunities
-        self.tracker = Tracker(s, self.db, self.uw, self.publisher, self.renderers)
-        if self.uw is not None:
-            self.watch = WatchEngine(s, self.db, self.uw, self.publisher)
+            self.watch = WatchEngine(s,self.db,self.uw,self.publisher)
+        self.tracker = Tracker(s,self.db,self.uw,self.publisher,self.renderers)
 
         options_callback = None
         if s.owner_user_id is not None and s.owner_user_id > 0:
@@ -194,6 +207,7 @@ class AutomationRuntime:
             health=self.health,
             on_options_notice=options_callback,
         )
+        self.webhook.market_data = self.uw if tws_mode else None
         await self.webhook.start()
 
         self.ready = True
@@ -238,6 +252,7 @@ class AutomationRuntime:
             "automation_ready": self.ready,
             "leader": self.is_leader,
             "flags": {k: v for k, v in vars(self.settings.flags).items()},
+            "market_data": self.uw.health() if getattr(self.uw, "source", None) == "TWS" else {"source":"UW"},
         }
 
     def _spawn(self, coro, name: str) -> asyncio.Task:
@@ -498,13 +513,17 @@ class AutomationRuntime:
         lines.append(f"Approval price tolerance: ${self.settings.approval.confirmation_tolerance_abs} · configured price range enforced")
         if self.uw is not None:
             lines.append(
-                f"UW requests (this process): {self.uw.request_count} · "
+                f"{getattr(self.uw, 'source', 'UW')} requests (this process): {self.uw.request_count} · "
                 f"429: {self.uw.rate_limited_count} · errors: {self.uw.error_count}"
             )
             if self.uw.last_rate:
                 lines.append("UW headers: " + ", ".join(
                     f"{k.replace('x-uw-', '')}={v}" for k, v in self.uw.last_rate.items()
                 ))
+        if getattr(self.uw, "source", None) == "TWS":
+            state=self.uw.health()
+            lines.append("TWS bridge: "+("connected" if state["tws_connected"] else "OFFLINE — quotes unavailable"))
+            lines.append("SPX radar: bounded activity estimates · UW flow scanners paused")
         if self.tracker and self.tracker.last_error:
             lines.append(f"Tracker last error: {self.tracker.last_error}")
         if self.liquidity and self.liquidity.last_error:

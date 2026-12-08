@@ -317,7 +317,7 @@ class Settings:
             or self.flags.liquidity_radar
             or self.flags.flow_selection
         )
-        if uw_needed and not self.uw_api_key:
+        if uw_needed and not self.uw_api_key and os.getenv("MARKET_DATA_PROVIDER", "UW").upper() != "TWS":
             issues.append("UW_API_KEY is missing")
         if self.flags.tv_intake and not self.tv_webhook_secret:
             issues.append("TV_WEBHOOK_SECRET is missing")
