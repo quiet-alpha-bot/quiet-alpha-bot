@@ -27,6 +27,9 @@ from __future__ import annotations
 import hmac
 import json
 import logging
+from dataclasses import dataclass
+from datetime import timezone
+from hashlib import sha256
 from typing import Awaitable, Callable, Optional
 
 from aiohttp import web
@@ -36,6 +39,12 @@ from .db import Database
 from .models import Direction, dec, parse_ts
 
 logger = logging.getLogger("quiet-alpha.webhook")
+
+OPTIONS_ALERT_PATH = "/webhook/quiet-alpha-options"
+OPTIONS_EVENT_TYPES = ("OPTIONS_WATCH", "OPTIONS_WATCH_TEST")
+OPTIONS_TICKERS = frozenset(
+    ("AMZN", "GOOGL", "AMD", "META", "TSLA", "PLTR", "AVGO", "TSM", "CRWD", "SNDK", "CRM", "NVDA", "COIN")
+)
 
 DIRECTION_ALIASES = {
     "CALL": Direction.CALL,
@@ -47,6 +56,12 @@ DIRECTION_ALIASES = {
 
 class SignalPayloadError(ValueError):
     pass
+
+
+@dataclass(frozen=True)
+class OptionsNotice:
+    id: int
+    message: str
 
 
 def parse_signal_payload(raw: dict) -> dict:
@@ -91,6 +106,31 @@ def parse_signal_payload(raw: dict) -> dict:
     }
 
 
+def parse_options_notice(raw: dict) -> OptionsNotice:
+    signal = parse_signal_payload(raw)
+    ticker = (signal["ticker"] or "").upper()
+    if ticker not in OPTIONS_TICKERS or signal["timeframe"] != "60":
+        raise SignalPayloadError("unsupported options alert symbol or timeframe")
+    event = signal["event_type"]
+    if event not in OPTIONS_EVENT_TYPES:
+        raise SignalPayloadError("unsupported options alert event")
+    price = signal["tv_price"]
+    if price is None or not price.is_finite() or price <= 0:
+        raise SignalPayloadError("price must be positive and finite")
+
+    direction = signal["direction"].value
+    bar_time = signal["signal_time"].astimezone(timezone.utc)
+    key = f"{event}|{ticker}|{direction}|{bar_time.isoformat()}"
+    event_id = int.from_bytes(sha256(key.encode()).digest()[:8], "big") >> 1
+    caption = "اختبار الربط · رسالة تجريبية" if event == "OPTIONS_WATCH_TEST" else "تأكّد الارتداد عند إغلاق شمعة الساعة"
+    return OptionsNotice(
+        event_id,
+        f"🦋 Quiet Alpha | {ticker} {direction}\n"
+        f"{caption}\n"
+        f"إغلاق السهم ${price:.2f}",
+    )
+
+
 class WebhookServer:
     def __init__(
         self,
@@ -102,6 +142,7 @@ class WebhookServer:
         intake_enabled: bool,
         on_new_signal: Callable[[int], Awaitable[None]],
         health: Callable[[], dict],
+        on_options_notice: Optional[Callable[[OptionsNotice], None]] = None,
     ) -> None:
         self._db = db
         self._secret = secret
@@ -110,12 +151,14 @@ class WebhookServer:
         self._max_body = max_body_bytes
         self._intake_enabled = intake_enabled
         self._on_new_signal = on_new_signal
+        self._on_options_notice = on_options_notice
         self._health = health
         self._runner: Optional[web.AppRunner] = None
 
     async def start(self) -> None:
         app = web.Application(client_max_size=self._max_body)
         app.router.add_post(self._path, self._handle_signal)
+        app.router.add_post(OPTIONS_ALERT_PATH, self._handle_options_notice)
         app.router.add_get("/health", self._handle_health)
         app.router.add_get("/", self._handle_health)
         self._runner = web.AppRunner(app, access_log=None)
@@ -130,9 +173,10 @@ class WebhookServer:
             self._runner = None
 
     async def _handle_health(self, request: web.Request) -> web.Response:
-        return web.json_response({"ok": True, **self._health()})
+        options_ready = bool(self._intake_enabled and self._secret and self._on_options_notice)
+        return web.json_response({"ok": True, **self._health(), "options_alerts_ready": options_ready})
 
-    async def _handle_signal(self, request: web.Request) -> web.Response:
+    async def _authenticated_payload(self, request: web.Request) -> dict | web.Response:
         if not self._intake_enabled or not self._secret:
             return web.json_response({"ok": False, "error": "intake disabled"}, status=503)
 
@@ -152,6 +196,27 @@ class WebhookServer:
         if not hmac.compare_digest(provided.encode(), self._secret.encode()):
             logger.warning("Webhook rejected: bad secret from %s", request.remote)
             return web.json_response({"ok": False, "error": "unauthorized"}, status=401)
+        return raw
+
+    async def _handle_options_notice(self, request: web.Request) -> web.Response:
+        if self._on_options_notice is None:
+            return web.json_response({"ok": False, "error": "options alerts disabled"}, status=503)
+        raw = await self._authenticated_payload(request)
+        if isinstance(raw, web.Response):
+            return raw
+        try:
+            notice = parse_options_notice(raw)
+        except (ValueError, OverflowError, OSError):
+            return web.json_response({"ok": False, "error": "invalid options alert"}, status=400)
+        self._on_options_notice(notice)
+        return web.json_response({"ok": True, "queued": True}, status=202)
+
+    async def _handle_signal(self, request: web.Request) -> web.Response:
+        raw = await self._authenticated_payload(request)
+        if isinstance(raw, web.Response):
+            return raw
+        if str(raw.get("event_type") or "").strip().upper() in OPTIONS_EVENT_TYPES:
+            return web.json_response({"ok": False, "error": "send options alerts to the options route"}, status=400)
 
         try:
             signal = parse_signal_payload(raw)
