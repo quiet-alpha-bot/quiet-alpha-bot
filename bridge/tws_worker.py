@@ -69,8 +69,8 @@ class Feed(EWrapper):
     def greeks(self,rid,iv,delta):
         sub=self.by_id.get(rid)
         if sub:
-            if math.isfinite(delta) and abs(delta)<=1: sub['delta']=delta
-            if math.isfinite(iv) and 0<=iv<10: sub['iv']=iv
+            if delta is not None and math.isfinite(delta) and abs(delta)<=1: sub['delta']=delta
+            if iv is not None and math.isfinite(iv) and 0<=iv<10: sub['iv']=iv
     def tick(self,rid,field,value):
         sub=self.by_id.get(rid)
         if not sub or not math.isfinite(value) or value<0: return
