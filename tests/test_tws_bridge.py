@@ -54,6 +54,13 @@ class FeedTests(unittest.IsolatedAsyncioTestCase):
         self.f.limit=1
         await self.f.subscribe('SPXW261208C07300000',priority=True)
         with self.assertRaisesRegex(RuntimeError,'CAPACITY'): await self.f.subscribe('SPXW261208P07300000')
+    async def test_missing_greeks_do_not_break_quote_feed(self):
+        sub=await self.f.subscribe('SPXW261208C07300000')
+        self.f.greeks(sub['id'],None,None)
+        self.assertNotIn('delta',sub)
+        self.f.greeks(sub['id'],.2,.4)
+        self.assertEqual(sub['delta'],.4)
+
     async def test_delayed_price_is_never_usable(self):
         sub=await self.f.subscribe('SPXW261208C07300000');rid=sub['id']
         self.f.kind(rid,3);self.f.tick(rid,1,2);self.f.tick(rid,2,2.1)
